@@ -1,0 +1,422 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TextService = game:GetService("TextService")
+local me = Players.LocalPlayer
+local playerGui = me:WaitForChild("PlayerGui")
+
+local COMPACT_DISTANCE = 130 
+local MAX_WIDTH = 218
+local FULL_HEIGHT, SHORT_HEIGHT = 35, 20
+local TITLE_FONT, DETAIL_FONT = Enum.Font.GothamBold, Enum.Font.GothamMedium
+local GAP = 5
+local WHITE = Color3.fromRGB(250, 251, 255)
+local FRIEND = Color3.fromRGB(0, 150, 255)
+local COLORS = {
+    tribrid = FRIEND, tribird = FRIEND, triblood = FRIEND,
+    original = Color3.fromRGB(255, 0, 0),
+    witch = Color3.fromRGB(180, 100, 255),
+    hybrid = Color3.fromRGB(255, 165, 0),
+    heretic = Color3.fromRGB(200, 50, 150),
+    vampire = Color3.fromRGB(220, 50, 50),
+    werewolf = Color3.fromRGB(180, 130, 70),
+    phoenix = Color3.fromRGB(255, 215, 0),
+    immortal = Color3.fromRGB(200, 200, 200),
+    hunter = Color3.fromRGB(0, 255, 100),
+    mortal = WHITE,
+}
+COLORS.originalvampire = COLORS.original
+COLORS.upgradedoriginal = COLORS.original
+COLORS.upgradedoriginalvampire = COLORS.original
+COLORS.originalhybrid = COLORS.hybrid
+COLORS.originalheretic = COLORS.heretic
+COLORS.siphoner, COLORS.elderwitch, COLORS.muse = COLORS.witch, COLORS.witch, COLORS.witch
+
+local UI_NAME = "Tvl2_PlayerLabels"
+for _, old in ipairs(playerGui:GetChildren()) do
+    if old:IsA("ScreenGui") and (old.Name == UI_NAME
+        or (old.Name == "ESP_UI" and old:FindFirstChild("RefreshButton"))) then
+        old.Enabled = false
+        old:Destroy()
+    end
+end
+
+local screen = Instance.new("ScreenGui")
+screen.Name = UI_NAME
+screen.ResetOnSpawn = false
+screen.Parent = playerGui
+
+local refresh = Instance.new("TextButton")
+refresh.Name = "RefreshButton"
+refresh.Size = UDim2.fromOffset(34, 26)
+refresh.Position = UDim2.new(1, -44, 0, 8)
+refresh.BackgroundColor3 = Color3.fromRGB(21, 23, 32)
+refresh.BackgroundTransparency = 0.14
+refresh.BorderSizePixel = 0
+refresh.Font = Enum.Font.GothamBold
+refresh.TextSize = 12
+refresh.TextColor3 = WHITE
+refresh.Text = "R"
+refresh.Parent = screen
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 7)
+corner.Parent = refresh
+
+local tracked, connections = {}, {}
+local friends, speciesByName = {}, {}
+local stopped, loadingFriends, loadingSpecies = false, false, false
+
+local function clean(value)
+    if type(value) ~= "string" then return nil end
+    local s = value:gsub("[%c%s]+", " "):match("^%s*(.-)%s*$")
+    local lower = s:lower()
+    if s == "" or lower == "default" or lower == "unknown" or lower == "none"
+        or lower == "nil" or lower == "n/a" then return nil end
+    return s
+end
+
+local function key(s)
+    return (s:lower():gsub("[%s_%-]+", ""))
+end
+
+local function pretty(s)
+    return clean(s:gsub("_+", " "):gsub("(%l)(%u)", "%1 %2")) or s
+end
+
+local function readField(container, field)
+    if not container then return nil end
+    local value = clean(container:GetAttribute(field))
+    if value then return value end
+    local obj = container:FindFirstChild(field)
+    if obj and obj:IsA("StringValue") then return clean(obj.Value) end
+    return nil
+end
+
+local NAME_KEYS = {"CharacterName", "CharName", "Character"}
+local SPECIES_KEYS = {"SpecieType", "SpeciesType", "Species", "Specie"}
+local function firstField(container, fields, exclude)
+    if not container then return nil end
+    for _, field in ipairs(fields) do
+        local value = readField(container, field)
+        if value and (not exclude or value:lower():gsub("^@", "") ~= exclude) then
+            return value
+        end
+    end
+    return nil
+end
+
+local function getText(entry)
+    local player, model = entry.player, entry.character
+    local values = model:FindFirstChild("CharacterValues")
+    local account = player.Name:lower()
+    local name = firstField(model, NAME_KEYS, account) or firstField(values, NAME_KEYS, account)
+        or firstField(player, NAME_KEYS, account)
+    local modelName = clean(model.Name)
+    if not name and modelName and modelName:lower():gsub("^@", "") ~= account and modelName ~= "Character"
+        and modelName ~= "Model" and modelName ~= "Rig" then
+        name = modelName
+    end
+    local species = firstField(model, SPECIES_KEYS) or firstField(values, SPECIES_KEYS)
+        or firstField(player, SPECIES_KEYS) or (name and speciesByName[key(name)])
+    local user = "@" .. player.Name
+    local title = name and pretty(name) or clean(player.DisplayName) or user
+    local same = title:lower():gsub("^@", "") == account
+    if same then title = user end
+    local detail = same and "" or user
+    if species then
+        detail = (detail == "" and "" or detail .. "  ·  ") .. pretty(species)
+    end
+    local tint = friends[player.UserId] and FRIEND or COLORS[key(species or "")] or WHITE
+    return title, detail, tint
+end
+
+local function invalidate()
+    for _, entry in pairs(tracked) do entry.nextRead = 0 end
+end
+
+local function loadFriends()
+    if loadingFriends then return end
+    loadingFriends = true
+    task.spawn(function()
+        local cache = {}
+        local ok = pcall(function()
+            local pages = Players:GetFriendsAsync(me.UserId)
+            while not stopped do
+                for _, friend in ipairs(pages:GetCurrentPage()) do
+                    if friend.Id then cache[friend.Id] = true end
+                end
+                if pages.IsFinished then break end
+                pages:AdvanceToNextPageAsync()
+            end
+        end)
+        loadingFriends = false
+        if ok and not stopped then
+            friends = cache
+            invalidate()
+        end
+    end)
+end
+
+local function loadSpecies()
+    if loadingSpecies then return end
+    loadingSpecies = true
+    task.spawn(function()
+        local cache = {}
+        local ok = pcall(function()
+            local modules = ReplicatedStorage:WaitForChild("ModuleScripts", 5)
+            local data = modules and modules:WaitForChild("Data", 5)
+            local source = data and data:WaitForChild("CharacterSpecies", 5)
+            if not source or stopped then return end
+            local contents = require(source)
+            for species, group in pairs(contents) do
+                if clean(species) and type(group) == "table" then
+                    for k, v in pairs(group) do
+                        local name = clean(k) or clean(v)
+                        if not name and type(v) == "table" then
+                            name = clean(v.CharacterName) or clean(v.Name)
+                        end
+                        if name then
+                            local id = key(name)
+                            if cache[id] == nil then cache[id] = species
+                            elseif cache[id] ~= species then cache[id] = false end
+                        end
+                    end
+                end
+            end
+        end)
+        loadingSpecies = false
+        if ok and not stopped and next(cache) then
+            speciesByName = cache
+            invalidate()
+        end
+    end)
+end
+
+local function reload()
+    invalidate()
+    loadSpecies()
+    loadFriends()
+end
+
+local function line(parent, name, y, h, font, size)
+    local label = Instance.new("TextLabel")
+    label.Name = name
+    label.BackgroundTransparency = 1
+    label.BorderSizePixel = 0
+    label.TextStrokeColor3 = Color3.fromRGB(9, 11, 17)
+    label.TextStrokeTransparency = 0.48
+    label.Position = UDim2.fromOffset(5, y)
+    label.Size = UDim2.new(1, -10, 0, h)
+    label.Text = ""
+    label.TextSize = size
+    label.Font = font
+    label.TextColor3 = WHITE
+    label.TextTruncate = Enum.TextTruncate.AtEnd
+    label.TextWrapped = false
+    label.AutoLocalize = false
+    label.Parent = parent
+    return label
+end
+
+local function detach(entry)
+    if not entry.tag then return end
+    entry.tag:Destroy()
+    entry.glow:Destroy()
+    entry.tag, entry.glow, entry.title, entry.detail = nil, nil, nil, nil
+    entry.character, entry.head, entry.tint, entry.compact = nil, nil, nil, nil
+end
+
+local function attach(entry, model, head)
+    detach(entry)
+    local tag = Instance.new("BillboardGui")
+    tag.Name = "Tvl2_NameTag"
+    tag.Archivable = false
+    tag.Enabled = false
+    tag.AlwaysOnTop = true
+    tag.LightInfluence = 0
+    tag.Adornee = head
+    tag.SizeOffset = Vector2.new(0, 0.5)
+    tag.Parent = head
+
+    entry.title = line(tag, "Character", 2, 16, TITLE_FONT, 13)
+    entry.detail = line(tag, "UserAndSpecies", 18, 14, DETAIL_FONT, 11)
+
+    local glow = Instance.new("Highlight")
+    glow.Name = "Tvl2_Highlight"
+    glow.Archivable = false
+    glow.Enabled = false
+    glow.Adornee = model
+    glow.FillTransparency = 0.87
+    glow.OutlineTransparency = 0.22
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.Parent = model
+    entry.character, entry.head, entry.tag, entry.glow = model, head, tag, glow
+    entry.height = nil
+    entry.nextRead = 0
+end
+
+local BOUNDS = Vector2.new(4096, 100)
+local function widthOf(label, font)
+    local bounds = TextService:GetTextSize(label.Text, label.TextSize, font, BOUNDS)
+    return math.clamp(math.ceil(bounds.X) + 18, 44, MAX_WIDTH)
+end
+
+local function updateText(entry)
+    local title, detail, tint = getText(entry)
+    if title ~= entry.title.Text or detail ~= entry.detail.Text then
+        entry.title.Text, entry.detail.Text = title, detail
+        entry.narrow = widthOf(entry.title, TITLE_FONT)
+        entry.wide = math.max(entry.narrow, widthOf(entry.detail, DETAIL_FONT))
+        entry.compact = nil
+    end
+    if tint ~= entry.tint then
+        entry.tint = tint
+        entry.accent = tint:Lerp(WHITE, 0.42)
+        entry.glow.FillColor = tint
+        entry.glow.OutlineColor = tint
+        entry.detail.TextColor3 = entry.accent
+        entry.compact = nil
+    end
+end
+
+local candidates, shown = {}, {}
+local clock = 0
+
+local function collect(entry, camera)
+    local model = entry.player.Character
+    local head = model and model:FindFirstChild("Head")
+    local human = model and model:FindFirstChildOfClass("Humanoid")
+    if not head or not head:IsA("BasePart") or not human or human.Health <= 0
+        or not model:IsDescendantOf(workspace) then
+        detach(entry)
+        return
+    end
+    if entry.head ~= head or entry.character ~= model or entry.tag.Parent ~= head
+        or entry.glow.Parent ~= model then
+        attach(entry, model, head)
+    end
+    local tag, glow = entry.tag, entry.glow
+    local pos = head.Position
+    local visible = false
+    if camera then
+        local point, inside = camera:WorldToViewportPoint(pos)
+        visible = inside and point.Z > 0
+    end
+    if not visible then
+        if tag.Enabled then tag.Enabled = false end
+        if glow.Enabled then glow.Enabled = false end
+        return
+    end
+    if clock >= entry.nextRead then
+        updateText(entry)
+        entry.nextRead = clock + 0.35
+    end
+    if not glow.Enabled then glow.Enabled = true end
+    local height = head.Size.Y * 0.5 + 0.55
+    if entry.height ~= height then
+        entry.height = height
+        tag.StudsOffsetWorldSpace = Vector3.new(0, height, 0)
+    end
+    local anchor, inside = camera:WorldToViewportPoint(pos + tag.StudsOffsetWorldSpace)
+    if not inside or anchor.Z <= 0 then
+        if tag.Enabled then tag.Enabled = false end
+        return
+    end
+    entry.x, entry.bottom = anchor.X, anchor.Y
+    entry.distance = (camera.CFrame.Position - pos).Magnitude
+
+    entry.rank = entry.distance - (tag.Enabled and 0.5 or 0)
+    candidates[#candidates + 1] = entry
+end
+
+local function nearest(a, b)
+    if a.rank == b.rank then return a.player.UserId < b.player.UserId end
+    return a.rank < b.rank
+end
+
+local function fits(entry, w, h, viewport)
+    local left, right = entry.x - w * 0.5, entry.x + w * 0.5
+    local top = entry.bottom - h
+    if left < 0 or right > viewport.X or top < 0 or entry.bottom > viewport.Y then
+        return false
+    end
+    for _, other in ipairs(shown) do
+        if left < other.right + GAP and right > other.left - GAP
+            and top < other.bottom + GAP and entry.bottom > other.top - GAP then
+            return false
+        end
+    end
+    entry.left, entry.right, entry.top = left, right, top
+    return true
+end
+
+local function place(entry, viewport)
+    local compact = entry.detail.Text == "" or entry.distance > COMPACT_DISTANCE
+    if not compact and not fits(entry, entry.wide, FULL_HEIGHT, viewport) then compact = true end
+    if compact and not fits(entry, entry.narrow, SHORT_HEIGHT, viewport) then
+        if entry.tag.Enabled then entry.tag.Enabled = false end
+        return
+    end
+    if entry.compact ~= compact then
+        entry.compact = compact
+        entry.tag.Size = UDim2.fromOffset(compact and entry.narrow or entry.wide,
+            compact and SHORT_HEIGHT or FULL_HEIGHT)
+        entry.detail.Visible = not compact
+        entry.title.TextColor3 = compact and entry.accent or WHITE
+    end
+    if not entry.tag.Enabled then entry.tag.Enabled = true end
+    shown[#shown + 1] = entry
+end
+
+local function track(player)
+    if player ~= me and not tracked[player] then
+        tracked[player] = { player = player }
+    end
+end
+
+local function untrack(player)
+    local entry = tracked[player]
+    if entry then
+        detach(entry)
+        tracked[player] = nil
+    end
+end
+
+local function stop()
+    if stopped then return end
+    stopped = true
+    for _, signal in ipairs(connections) do signal:Disconnect() end
+    for _, entry in pairs(tracked) do detach(entry) end
+    table.clear(tracked)
+    table.clear(candidates)
+    table.clear(shown)
+end
+
+local function render(dt)
+    if screen.Parent ~= playerGui then stop() return end
+    clock = clock + dt
+    local camera = screen.Enabled and workspace.CurrentCamera
+    table.clear(candidates)
+    table.clear(shown)
+    for _, entry in pairs(tracked) do collect(entry, camera) end
+    if #candidates == 0 then return end
+    table.sort(candidates, nearest)
+    local viewport = camera.ViewportSize
+    for _, entry in ipairs(candidates) do place(entry, viewport) end
+end
+
+connections = {
+    Players.PlayerAdded:Connect(track),
+    Players.PlayerRemoving:Connect(untrack),
+    screen.Destroying:Connect(stop),
+    refresh.Activated:Connect(reload),
+    RunService.PreRender:Connect(render),
+}
+if script and script:IsA("LocalScript") then
+    connections[#connections + 1] = script.Destroying:Connect(function()
+        stop()
+        screen:Destroy()
+    end)
+end
+for _, player in ipairs(Players:GetPlayers()) do track(player) end
+reload()
